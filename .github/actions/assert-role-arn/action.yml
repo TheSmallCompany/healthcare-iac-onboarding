@@ -4,12 +4,13 @@
 # variables. Originally used by the reference consumer-pipeline template
 # to fail fast when a per-env suffix variable was missing.
 #
-# DEPRECATED 2026-05-27 (ADR-056 M7 / D1, healthcare-iac#1288).
-# The reference template no longer calls this action — the bot now
+# DEPRECATED 2026-05-27.
+# The reference template no longer calls this action. Healthcare IaC
 # writes env-scoped `vars.AWS_ROLE_ARN` (no suffix) to each GitHub
-# Environment on /bind, so a missing variable surfaces as an env-scope
-# resolution error in configure-aws-credentials itself, with no
-# pre-flight indirection needed.
+# Environment during onboarding, so a missing variable surfaces as an
+# env-scope resolution error in configure-aws-credentials itself, with no
+# pre-flight indirection needed. Migration steps: "Environment variable
+# convention" in templates/consumer-pipeline/README.md.
 #
 # This action is kept for backward compat — any customer who copied the
 # pre-D1 template can still use it. Will be removed in a follow-up after
@@ -17,13 +18,14 @@
 #
 # F58 part 3.
 ---
-name: "Assert role ARN (DEPRECATED — see ADR-056 M7 / D1)"
+name: "Assert role ARN (DEPRECATED)"
 description: >
-  [DEPRECATED 2026-05-27 — healthcare-iac#1288]
-  Pre-flight check that the legacy suffix-form `AWS_ROLE_ARN_<ENV>` is
-  set and looks like an IAM role ARN. Superseded by env-scoped
-  `vars.AWS_ROLE_ARN` in the post-D1 reference template; new
-  workflows should not call this action.
+  [DEPRECATED 2026-05-27] Pre-flight check that the legacy suffix-form
+  `AWS_ROLE_ARN_<ENV>` is set and looks like an IAM role ARN. Superseded
+  by env-scoped `vars.AWS_ROLE_ARN` in the reference template; new
+  workflows should not call this action. To migrate, see "Environment
+  variable convention" in templates/consumer-pipeline/README.md of
+  TheSmallCompany/healthcare-iac-onboarding.
 
 inputs:
   env:
@@ -34,8 +36,8 @@ inputs:
     # NOTE: avoid ${{ ... }} syntax in description fields — the runner
     # evaluates expressions even in metadata and rejects context refs
     # not valid in composite-action scope (e.g., vars.*, secrets.*).
-    # Surfaced during F58-pt3 rollout; see issue #3 for the broader
-    # manifest-lint kaizen.
+    # Surfaced during F58-pt3 rollout. actionlint can't check composite
+    # manifests, so the bats test below guards this instead.
     description: >
       The role-ARN value to assert. In a customer workflow the caller
       typically passes the corresponding repo variable for the target
