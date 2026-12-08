@@ -221,6 +221,9 @@ jobs:
     # merges; GitHub's anti-recursion suppresses the equivalent push
     # trigger). Both paths drive the same dev build.
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'repository_dispatch' && github.event.action == 'healthcare-iac-contract-sync')
+    # D1 (healthcare-iac#1288): scopes `vars.AWS_ROLE_ARN` to the dev
+    # Environment, where the bot writes it on /bind. No reviewers on dev.
+    environment: dev
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

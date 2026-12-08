@@ -66,6 +66,19 @@ STATUS_EXAMPLE="$(cd "$(dirname "$BATS_TEST_FILENAME")/../../../.." && pwd)/temp
     | grep -qE '^[[:space:]]+environment:[[:space:]]+dev([[:space:]]|$|#)'
 }
 
+@test "D1: every job that reads vars.AWS_ROLE_ARN declares a job-level environment" {
+  # An env-scoped variable only resolves inside a job that declares
+  # `environment:`. Without it the expression reads the repo-level
+  # variable, which the bot never writes — empty role, OIDC fails.
+  awk '
+    /^  [a-z][a-zA-Z0-9_-]*:$/ { check(); job=$1; uses=0; env=0; next }
+    /\$\{\{[[:space:]]*vars\.AWS_ROLE_ARN([^_A-Z]|$)/ { uses=1 }
+    /^    environment:[[:space:]]+[a-z]/ { env=1 }
+    function check() { if (job != "" && uses && !env) { print "missing environment: " job; bad=1 } }
+    END { check(); exit bad }
+  ' "$TEMPLATE_YML"
+}
+
 @test "D1: healthcare-iac-status.example uses env-scoped vars.AWS_ROLE_ARN (no legacy suffix)" {
   ! grep -E 'vars\.AWS_ROLE_ARN_(DEV|STAGING|PROD)' "$STATUS_EXAMPLE"
 }
