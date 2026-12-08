@@ -760,3 +760,46 @@ EOF
   [ "$status" -eq 1 ]
   [[ "$output" == *"'CVE-2026-5555' has no ISE-NNN entry"* ]]
 }
+
+# ── Published entry format (templates/consumer-pipeline/README.md) ──
+# Clients copy the entry format from the README's "Suppressing a
+# finding" section into their own register. If the parser and the
+# documented format drift apart, clients follow the docs and the check
+# rejects them. These tests unfence the README's example, fill in its
+# placeholders, and run it through the real check.
+
+README_MD="$ACTION_DIR/../../../templates/consumer-pipeline/README.md"
+
+readme_entry() {
+  awk '/^```markdown$/ {f = 1; next} f && /^```$/ {exit} f' "$README_MD"
+}
+
+@test "published format: the README's example entry parses and documents its advisory ID" {
+  run readme_entry
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"## ISE-001"* ]]
+  readme_entry \
+    | sed -e 's/`CVE-YYYY-NNNNN` or `GHSA-xxxx-xxxx-xxxx`/`CVE-2026-1234`/' \
+          -e 's/\(\*\*Re-validate by\*\*[[:space:]]*|[[:space:]]*\)YYYY-MM-DD/\12026-12-01/' \
+    > "$REGISTER"
+  # Guard the sed: if the README's placeholders change, fail loudly here
+  # rather than pass on a register that never got a real ID.
+  grep -q 'CVE-2026-1234' "$REGISTER"
+  grep -q '2026-12-01' "$REGISTER"
+  echo 'CVE-2026-1234 exp:2026-12-01' > "$IGNORE"
+  run check
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"documented: 'CVE-2026-1234' → ISE-001"* ]]
+}
+
+@test "published format: an advisory missing from the README-format register is rejected and the error points at the README" {
+  readme_entry \
+    | sed -e 's/`CVE-YYYY-NNNNN` or `GHSA-xxxx-xxxx-xxxx`/`CVE-2026-1234`/' \
+          -e 's/\(\*\*Re-validate by\*\*[[:space:]]*|[[:space:]]*\)YYYY-MM-DD/\12026-12-01/' \
+    > "$REGISTER"
+  printf '%s\n' 'CVE-2026-1234 exp:2026-12-01' 'CVE-2026-9999 exp:2026-12-01' > "$IGNORE"
+  run check
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"'CVE-2026-9999' has no ISE-NNN entry"* ]]
+  [[ "$output" == *"templates/consumer-pipeline/README.md"* ]]
+}

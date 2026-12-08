@@ -27,9 +27,9 @@ inputs:
     default: "docs/security/image-scan-exceptions.md"
     description: >
       Path, relative to the repository root, of the image-scan exceptions
-      register. healthcare-iac's docs/security/image-scan-exceptions.md is
-      the format reference: one `## ISE-NNN — <title>` heading per entry
-      with `**Advisory ID**` and `**Re-validate by**` table rows.
+      register. The entry format is in templates/consumer-pipeline/README.md
+      ("Suppressing a finding"): one `## ISE-NNN — <title>` heading per
+      entry with `**Advisory ID**` and `**Re-validate by**` table rows.
   ignore-path:
     required: false
     default: ".trivyignore"

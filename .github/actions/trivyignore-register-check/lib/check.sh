@@ -418,7 +418,7 @@ check_trivyignore_register() {
     trc_error "Register ${register} not found, but ${n_ids} advisory ID(s) are suppressed in ${present}. Create it (healthcare-iac's docs/security/image-scan-exceptions.md is the format reference) and add an ISE-NNN entry per suppressed advisory — iac#2641."
     while read -r id; do
       [[ -n "$id" ]] || continue
-      trc_error "Suppressed advisory '${id}' has no ISE-NNN entry in ${register}. Every .trivyignore entry needs a register entry (iac#2641) — see the register's \"Entry format\" section."
+      trc_error "Suppressed advisory '${id}' has no ISE-NNN entry in ${register}. Every .trivyignore entry needs a register entry (iac#2641) — see the entry format under \"Suppressing a finding\" in https://github.com/TheSmallCompany/healthcare-iac-onboarding/blob/main/templates/consumer-pipeline/README.md"
     done <<< "$ids"
     return 1
   fi
@@ -433,7 +433,7 @@ check_trivyignore_register() {
     [[ -n "$id" ]] || continue
     matches=$(awk -F'\t' -v id="$id" '$2 == id' <<< "$reg")
     if [[ -z "$matches" ]]; then
-      trc_error "Suppressed advisory '${id}' has no ISE-NNN entry in ${register}. Every .trivyignore entry needs a register entry (iac#2641) — see the register's \"Entry format\" section."
+      trc_error "Suppressed advisory '${id}' has no ISE-NNN entry in ${register}. Every .trivyignore entry needs a register entry (iac#2641) — see the entry format under \"Suppressing a finding\" in https://github.com/TheSmallCompany/healthcare-iac-onboarding/blob/main/templates/consumer-pipeline/README.md"
       failures=$((failures + 1))
       continue
     fi
