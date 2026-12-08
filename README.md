@@ -1,28 +1,35 @@
 # healthcare-iac-onboarding
 
-Customer-facing onboarding artifacts for the **Healthcare IaC** consumer CI/CD platform.
+The public home of the shared GitHub Actions and reference pipeline templates
+for [Healthcare IaC](https://healthcare-iac.com) clients.
 
-If you are an external customer, **start here:** [`ONBOARDING.md`](ONBOARDING.md).
+## Getting started
 
-## What this repo is
+There is no public sign-up: the call comes first. Book a 30-minute call at
+<https://calendly.com/chad-healthcare-iac/30min>, or write to the contact
+address on [healthcare-iac.com](https://healthcare-iac.com).
 
-This is the public companion repo for [`TheSmallCompany/healthcare-iac`](https://github.com/TheSmallCompany/healthcare-iac) (private). It hosts the customer-facing artifacts that an external repository owner needs to onboard their application to our managed AWS infrastructure platform:
+[`ONBOARDING.md`](ONBOARDING.md) describes what happens after that.
 
-- The full onboarding walkthrough — [`ONBOARDING.md`](ONBOARDING.md)
-- The onboarding issue template — file an issue [here](https://github.com/TheSmallCompany/healthcare-iac-onboarding/issues/new?template=customer-onboarding-cicd.yml)
-- The reference GitHub Actions workflow your repo will use — [`templates/consumer-pipeline/build-and-promote.yml`](templates/consumer-pipeline/build-and-promote.yml)
-- Examples of cluster-side and CI-side artifacts you'll see — [`templates/consumer-pipeline/`](templates/consumer-pipeline/)
+## What's here
 
-The actual infrastructure-as-code, the bot Lambda, the maintainer runbook, and the design docs live in the private companion repo — you don't need access to them.
+**Shared GitHub Actions**, used from a client pipeline as
+`TheSmallCompany/healthcare-iac-onboarding/.github/actions/<name>@main`:
+
+- [`healthcare-iac-status`](.github/actions/healthcare-iac-status/): checks
+  that the infrastructure for your contract is ready before a build runs.
+- [`trivyignore-register-check`](.github/actions/trivyignore-register-check/):
+  fails the build when `.trivyignore` suppresses an advisory that has no entry
+  in the image-scan exceptions register.
+- [`assert-role-arn`](.github/actions/assert-role-arn/): deprecated, and kept
+  only for pipelines copied from an older template.
+
+**Reference templates** in
+[`templates/consumer-pipeline/`](templates/consumer-pipeline/): the
+build-and-promote workflow and the examples that go with it.
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE). Covers the documentation and template content in this repo. The infrastructure platform itself is operated by The Small Company under a separate commercial relationship.
-
-## Reporting an issue
-
-- **Onboarding request?** Use the issue template above.
-- **Bug in the reference workflow?** File an issue with the `bug` label.
-- **Doc unclear?** File an issue with the `docs` label.
-
-For drive-by spam: this repo limits interactions to existing GitHub users (>24 hours old). The maintainer team triages weekly and locks/closes off-topic issues.
+MIT, see [`LICENSE`](LICENSE). It covers the documentation, actions and
+templates in this repository. The infrastructure platform itself is operated by
+The Small Company under a separate commercial agreement.
