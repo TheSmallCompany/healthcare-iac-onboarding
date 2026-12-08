@@ -803,3 +803,23 @@ readme_entry() {
   [[ "$output" == *"'CVE-2026-9999' has no ISE-NNN entry"* ]]
   [[ "$output" == *"templates/consumer-pipeline/README.md"* ]]
 }
+
+@test "published format: a missing register's error points at the README, not a private file" {
+  echo 'CVE-2026-1234 exp:2026-12-01' > "$IGNORE"
+  run check
+  [ "$status" -eq 1 ]
+  # Assert on the "not found" line itself: R4 also emits a per-ID R3 error,
+  # which carries the README pointer on its own.
+  local line
+  line=$(grep "not found" <<< "$output")
+  [[ "$line" == *"templates/consumer-pipeline/README.md"* ]]
+  [[ "$line" != *"healthcare-iac's"* ]]
+}
+
+@test "client-facing messages name no private file or issue (healthcare-iac's …, iac#N)" {
+  # Clients see these messages in their own build logs and can't open
+  # anything in the private repository. Comments may cite iac#N freely;
+  # only the strings passed to trc_* reach a client.
+  run grep -nE "trc_[a-z]+ .*(healthcare-iac's|iac#[0-9])" "$LIB"
+  [ "$status" -eq 1 ]
+}
