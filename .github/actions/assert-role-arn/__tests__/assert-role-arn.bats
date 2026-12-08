@@ -153,3 +153,18 @@ STATUS_EXAMPLE="$(cd "$(dirname "$BATS_TEST_FILENAME")/../../../.." && pwd)/temp
   run assert_role_arn "prod" "arn:aws:iam::123456789012:role/hiac-demo01-prod-deploy"
   [ "$status" -eq 0 ]
 }
+
+@test "public text: action name and description cite no private issue or ADR" {
+  # Both show in client Actions logs and the action's page. Clients can't
+  # open anything in the private repository.
+  local text
+  text="$(yq '.name + " " + .description' "$ACTION_YML")"
+  [[ -n "$text" ]]
+  ! grep -qE 'healthcare-iac#|iac#[0-9]|ADR-[0-9]' <<< "$text"
+}
+
+@test "public text: the migration pointer names a section that exists in the template README" {
+  # Read the folded description as GitHub renders it: the phrase may wrap.
+  yq '.description' "$ACTION_YML" | grep -q '"Environment variable convention"'
+  grep -q '^## Environment variable convention$' "$(dirname "$TEMPLATE_YML")/README.md"
+}
