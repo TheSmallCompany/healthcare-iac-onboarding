@@ -10,11 +10,17 @@ on:
   pull_request:
     paths:
       - '.github/actions/**'
+      # Tests also read templates/: the D1 checks read build-and-promote.yml,
+      # and the register-format checks read consumer-pipeline/README.md.
+      - 'templates/**'
       - '.github/workflows/test-actions.yml'
   push:
     branches: [main]
     paths:
       - '.github/actions/**'
+      # Tests also read templates/: the D1 checks read build-and-promote.yml,
+      # and the register-format checks read consumer-pipeline/README.md.
+      - 'templates/**'
       - '.github/workflows/test-actions.yml'
 
 permissions:

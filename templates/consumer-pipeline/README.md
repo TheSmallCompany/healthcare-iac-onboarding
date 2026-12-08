@@ -15,8 +15,8 @@ cadence.
 
 ## Placeholders
 
-The reference workflow contains placeholders the maintainer fills in
-during onboarding via the runbook:
+The reference workflow contains placeholders. The onboarding service gives
+you their values when you reach that step:
 
 | Placeholder               | Replaced with                                                       |
 | ------------------------- | ------------------------------------------------------------------- |
@@ -27,37 +27,46 @@ during onboarding via the runbook:
 | `{{ .StagingAccountId }}` | AWS account ID for the staging workloads account                    |
 | `{{ .ProdAccountId }}`    | AWS account ID for the prod workloads account                       |
 
-You'll see the substituted values posted on your onboarding issue once
-the contract PR merges and the foundation stack provisions your roles.
-
 ## How to use these files
 
-1. The maintainer posts the filled-in versions of these files to your
-   onboarding issue.
-2. Copy the contents of `build-and-promote.yml` into
-   `.github/workflows/build-and-promote.yml` in your application repo.
-3. Configure repo + environment variables per
-   [`ONBOARDING.md`](../../ONBOARDING.md).
-4. Configure branch protection on `deploy/overlays/staging/**` and
+Onboarding starts with a call (see [`ONBOARDING.md`](../../ONBOARDING.md)).
+After that, the onboarding service walks you through these steps:
+
+1. Copy the contents of `build-and-promote.yml` into
+   `.github/workflows/build-and-promote.yml` in your application repo and
+   fill in the placeholders.
+2. Create the GitHub Environments `dev`, `staging` and `prod` (see
+   [Environment variable convention](#environment-variable-convention)).
+3. Configure branch protection on `deploy/overlays/staging/**` and
    `deploy/overlays/prod/**`.
-5. Push to `main` — first run should produce a green build, image push,
+4. Push to `main` — first run should produce a green build, image push,
    and overlay-bump PR for `dev`.
 
 ## Environment variable convention
 
 Each env job (`build-dev`, `promote-staging`, `promote-prod`) and the
-`status` job declare a job-level `environment:`. The bot writes a single
-env-scoped variable `AWS_ROLE_ARN` to each GitHub Environment on `/bind`
-— GitHub's variable-scoping rules then ensure each job reads its own
-environment's role. No suffix-by-string switching, no per-env variable
-names. See `ONBOARDING.md` for the verification step (`gh variable list
---env <env>`) and the troubleshooting flow if a variable is missing.
+`status` job declare a job-level `environment:`. When your repository is
+connected during onboarding, Healthcare IaC writes a single env-scoped
+variable `AWS_ROLE_ARN` to each GitHub Environment — GitHub's
+variable-scoping rules then ensure each job reads its own environment's
+role. No suffix-by-string switching, no per-env variable names.
 
-The reference template assumes this convention. If you copied an
-earlier version that used `vars.AWS_ROLE_ARN_DEV / _STAGING / _PROD`
-plus `Pre-flight: assert AWS_ROLE_ARN_<ENV>` steps, see
-[ADR-056 M7 / D1](https://github.com/TheSmallCompany/healthcare-iac/issues/1288)
-for the migration.
+To check, run this for each of `dev`, `staging` and `prod`:
+
+```sh
+gh variable list --env dev
+```
+
+Each should list `AWS_ROLE_ARN`. If one is missing, tell the onboarding
+service; don't set it by hand.
+
+The reference template assumes this convention. If you copied an earlier
+version that used `vars.AWS_ROLE_ARN_DEV / _STAGING / _PROD`, migrate it:
+
+1. Replace each `vars.AWS_ROLE_ARN_<ENV>` with `vars.AWS_ROLE_ARN`.
+2. Make sure every job that reads it declares `environment:` (`dev` for
+   `status` and `build-dev`).
+3. Delete the `Pre-flight: assert AWS_ROLE_ARN_<ENV> is set` steps.
 
 ## Image scanning
 
@@ -103,10 +112,36 @@ A `.trivyignore` line is only half of a suppression. The other half is an
 `ISE-NNN` entry in your repository's image-scan exceptions register at
 `docs/security/image-scan-exceptions.md` — the audit record of what was
 suppressed, why it is safe, who accepted it, and when it must be re-validated.
-The entry format (one `## ISE-NNN — <title>` heading per entry, with
-`**Advisory ID**` and `**Re-validate by**` table rows) is defined in
-[healthcare-iac's copy of the register][register]; copy its "Entry format"
-section into yours.
+Each entry is a level-2 `## ISE-NNN — <title>` heading followed by a table.
+The check reads the `**Advisory ID**` and `**Re-validate by**` rows; the rest
+are the audit record. Set `Re-validate by` no more than 90 days out, and use
+the same date as the `exp:` on the `.trivyignore` line, so the suppression and
+its paperwork expire together. Copy this for each entry:
+
+```markdown
+## ISE-001 — <one-line title>
+
+| Field              | Value                                     |
+| ------------------ | ----------------------------------------- |
+| **Advisory ID**    | `CVE-YYYY-NNNNN` or `GHSA-xxxx-xxxx-xxxx` |
+| **Package**        | `<name>@<version>`                        |
+| **Image / repo**   | `<ecr repo>` in `<env>`                   |
+| **Consumer repo**  | `<owner>/<repo>`                          |
+| **Severity**       | HIGH / CRITICAL                           |
+| **Accepted by**    | <name, email>                             |
+| **Accepted date**  | YYYY-MM-DD                                |
+| **Re-validate by** | YYYY-MM-DD                                |
+| **Source PR**      | <link>                                    |
+
+**Why it is safe:** <justification — reachability, compensating control,
+no exploit path in this deployment>
+
+**Verification command:** <a command an auditor can run to reproduce the
+assessment>
+```
+
+When the fix ships, remove the `.trivyignore` line and the entry in the same
+PR.
 
 Every build job runs the [`trivyignore-register-check`][register-check] action
 **immediately before the Trivy scan**. It reads `.trivyignore` and
@@ -135,7 +170,6 @@ registry. This gate's win is that Inspector goes quiet, not that it becomes
 unnecessary.
 
 [trivy]: https://trivy.dev/
-[register]: https://github.com/TheSmallCompany/healthcare-iac/blob/main/docs/security/image-scan-exceptions.md
 [register-check]: ../../.github/actions/trivyignore-register-check/
 
 ## What's NOT in these templates
@@ -151,7 +185,6 @@ unnecessary.
 
 ## References
 
-- [`ONBOARDING.md`](../../ONBOARDING.md) — customer-facing walkthrough
-- [`docs/runbooks/onboard-customer-cicd.md`](https://github.com/TheSmallCompany/healthcare-iac/blob/main/docs/runbooks/onboard-customer-cicd.md) — maintainer runbook (private repo)
-- [`docs/design/consumer-cicd-onboarding.md`](https://github.com/TheSmallCompany/healthcare-iac/blob/main/docs/design/consumer-cicd-onboarding.md) — ADR-47 design doc (private repo)
-- [`.github/actions/healthcare-iac-status/`](../../.github/actions/healthcare-iac-status/) — composite action source (vendored here per ADR-47 R21)
+- [`ONBOARDING.md`](../../ONBOARDING.md) — how onboarding starts
+- [`.github/actions/healthcare-iac-status/`](../../.github/actions/healthcare-iac-status/) — composite action source
+- [`.github/actions/trivyignore-register-check/`](../../.github/actions/trivyignore-register-check/) — the register check's source
