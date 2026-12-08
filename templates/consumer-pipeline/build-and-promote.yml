@@ -1,10 +1,10 @@
 #
-# Reference consumer-pipeline workflow (ADR-47).
+# Reference consumer-pipeline workflow.
 #
 # Copy this file into your application repository at
 # .github/workflows/build-and-promote.yml. Replace the placeholders
-# (between {{ }}) with the values the healthcare-iac maintainer posts on
-# your onboarding issue. After that, this is YOUR pipeline — modify it as
+# (between {{ }}) with the values the onboarding service gives you.
+# After that, this is YOUR pipeline — modify it as
 # your application evolves.
 #
 # What it does (pull-deploy model — the default):
@@ -26,7 +26,7 @@
 #   7. On `prod` Environment dispatch: re-sign + push to prod ECR, open
 #      an overlay-bump PR for prod (gated by Environment reviewers).
 #
-# Why contract-driven matrix (ADR-47 P7b item 9, iac#1299):
+# Why contract-driven matrix:
 #   The service list already lives in your infra-contract.yaml under
 #   ecr_repositories.repositories[]. Reading from there means single-
 #   image and multi-image consumers use the same workflow without forks,
@@ -52,7 +52,7 @@ on:
         required: true
         type: choice
         options: [staging, prod]
-  # ADR-47 §D2 (iac#1290) — bot-driven re-fire after a contract-sync
+  # Bot-driven re-fire after a contract-sync
   # PR merges. The consumer-onboarding bot POSTs repository_dispatch
   # with this event_type because GitHub suppresses push triggers on
   # App-authored merges (anti-recursion). This subscription lets the
@@ -79,8 +79,8 @@ jobs:
   # Status gate — only build if healthcare-iac says "ready"
   # ───────────────────────────────────────────────────────────────────
   status:
-    # ADR-056 M7 / D1 (healthcare-iac#1288): env-scoped vars.AWS_ROLE_ARN
-    # replaces the legacy _<ENV> suffix convention. The status job runs
+    # Env-scoped vars.AWS_ROLE_ARN replaces the legacy _<ENV> suffix
+    # convention. The status job runs
     # ahead of env promotion and needs SOME OIDC role for the sleep-state
     # SSM read; the dev role works fine (SSM param is env-agnostic, role
     # just needs SSM read permission). Job-level `environment: dev` is
@@ -106,11 +106,11 @@ jobs:
         if: steps.check.outputs.status != 'ready'
         run: |
           echo "::error::healthcare-iac status is '${{ steps.check.outputs.status }}'; refusing to build."
-          echo "See onboarding issue or run \`./scripts/verify-consumer-cicd.sh\` against your contract for diagnostics."
+          echo "Ask the Healthcare IaC onboarding service, through your AI assistant, what is blocking this environment."
           exit 1
 
   # ───────────────────────────────────────────────────────────────────
-  # Sleep-state gate (ADR-47 P6 / D9)
+  # Sleep-state gate
   # ───────────────────────────────────────────────────────────────────
   # Decides whether to proceed based on the target environment's
   # sleep-state. Without this gate, pushing to a deep-sleep environment
@@ -123,10 +123,9 @@ jobs:
   #   unknown     → warn + proceed (defense-in-depth: status is the
   #                  primary gate; sleep-state is supplementary)
   #
-  # Fail-fast on deep-sleep is enforced by iac#1316 lint
-  # (scripts/lint-template-sleep-gate.sh) — see ADR-47 P7b item 8 for
-  # the decision rationale (silent skip = anti-pattern; loud failure
-  # surfaces stalled deploys via copy-pasteable wake command).
+  # Fail-fast on deep-sleep is enforced by Healthcare IaC's template
+  # checks. Why fail rather than skip: a silent skip hides a stalled
+  # deploy; a loud failure surfaces it with a copy-pasteable wake command.
   sleep-gate:
     needs: status
     runs-on: ubuntu-latest
@@ -184,7 +183,7 @@ jobs:
   #
   # Schema validation of the optional `build:` block is enforced
   # provider-side by check_ecr_repositories_block in
-  # scripts/validate-infra-contract.py (iac#1317, PR α of item 9).
+  # scripts/validate-infra-contract.py.
   resolve-services:
     needs: [status, sleep-gate]
     runs-on: ubuntu-latest
@@ -217,12 +216,12 @@ jobs:
   build-dev:
     needs: [status, sleep-gate, resolve-services]
     # Fires on direct main pushes OR bot-driven repository_dispatch
-    # (ADR-47 §D2 — bot's post-merge re-fire after a contract-sync PR
+    # (the bot's post-merge re-fire after a contract-sync PR
     # merges; GitHub's anti-recursion suppresses the equivalent push
     # trigger). Both paths drive the same dev build.
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'repository_dispatch' && github.event.action == 'healthcare-iac-contract-sync')
-    # D1 (healthcare-iac#1288): scopes `vars.AWS_ROLE_ARN` to the dev
-    # Environment, where the bot writes it on /bind. No reviewers on dev.
+    # Scopes `vars.AWS_ROLE_ARN` to the dev Environment, where Healthcare
+    # IaC writes it during onboarding. No reviewers on dev.
     environment: dev
     runs-on: ubuntu-latest
     strategy:
@@ -250,19 +249,20 @@ jobs:
             "${{ matrix.service.context }}"
 
       - name: Check .trivyignore against the exceptions register
-        # Every suppressed finding needs an ISE-NNN register entry (iac#2641).
+        # Every suppressed finding needs an ISE-NNN register entry (see
+        # "Suppressing a finding" in templates/consumer-pipeline/README.md).
         # Runs before the scan so an undocumented suppression fails the build
         # before it can silence anything.
         uses: TheSmallCompany/healthcare-iac-onboarding/.github/actions/trivyignore-register-check@main
         with:
           register-path: docs/security/image-scan-exceptions.md
 
-      # ── Shift-left image scan (iac#2396) ─────────────────────────────
+      # ── Shift-left image scan ────────────────────────────────────────
       # Scans the image that was just built, BEFORE it is pushed. A HIGH or
       # CRITICAL vulnerability that has a fix available fails the job, so the
       # vulnerable artifact never reaches ECR at all.
       #
-      # Threshold rationale — recorded deliberately per iac#2396 item 2:
+      # Threshold rationale, recorded deliberately:
       #
       #   severity: HIGH,CRITICAL
       #       Failing on every MEDIUM against a typical base image blocks all
@@ -274,12 +274,12 @@ jobs:
       #   ignore-unfixed: true
       #       A CVE with no upstream fix cannot be actioned by rebuilding.
       #       Amazon Inspector's continuous rescan keeps reporting those until
-      #       a fix ships — that is its job, not this gate's (iac#2246).
+      #       a fix ships — that is its job, not this gate's.
       #
       #   exit-code: "1"
       #       WITHOUT this the action prints a findings table and ALWAYS
       #       succeeds. A scanner that cannot fail is worse than no scanner
-      #       because it looks like coverage (iac#2389, iac#2041).
+      #       because it looks like coverage.
       #
       #   TRIVY_IMAGE_SRC: docker
       #       Trivy's default source order is docker,containerd,podman,remote.
@@ -333,8 +333,8 @@ jobs:
         # canonical implementation in healthcare-iac uses a small
         # GitHub App-authenticated job; consumers can also use
         # nested-action tools like `peter-evans/create-pull-request`.
-        # Multi-service overlay layout (one folder per service) is
-        # tracked under iac#1299 items 2+4.
+        # Multi-service overlay layout (one folder per service) is not
+        # settled yet.
         run: |
           echo "TODO: open PR against TheSmallCompany/healthcare-iac"
           echo "      bumping deploy/overlays/dev/${CUSTOMER_CODE}/${{ matrix.service.name }}/kustomization.yaml"
@@ -375,7 +375,8 @@ jobs:
             "${{ matrix.service.context }}"
 
       - name: Check .trivyignore against the exceptions register
-        # Every suppressed finding needs an ISE-NNN register entry (iac#2641).
+        # Every suppressed finding needs an ISE-NNN register entry (see
+        # "Suppressing a finding" in templates/consumer-pipeline/README.md).
         # Runs before the scan so an undocumented suppression fails the build
         # before it can silence anything.
         uses: TheSmallCompany/healthcare-iac-onboarding/.github/actions/trivyignore-register-check@main
@@ -383,7 +384,7 @@ jobs:
           register-path: docs/security/image-scan-exceptions.md
 
       # Shift-left image scan — scans the built image before it is pushed.
-      # Full threshold rationale on the build-dev job above (iac#2396). The
+      # Full threshold rationale on the build-dev job above. The
       # config MUST stay identical across dev/staging/prod: a prod gate weaker
       # than the dev gate is enforced against by
       # scripts/lint-template-image-scan.sh.
@@ -408,7 +409,7 @@ jobs:
         run: |
           docker push "${{ steps.ecr.outputs.registry }}/${{ matrix.service.repo }}:${GITHUB_SHA}"
 
-      # Sigstore keyless required for staging per ADR-47 §D8. The
+      # Sigstore keyless signing is required for staging. The
       # signature's OIDC sub-claim includes `environment:staging`, which
       # the cluster's Kyverno verify-image policy pins.
       - name: Sign image (Sigstore keyless, staging, ${{ matrix.service.name }})
@@ -456,7 +457,8 @@ jobs:
             "${{ matrix.service.context }}"
 
       - name: Check .trivyignore against the exceptions register
-        # Every suppressed finding needs an ISE-NNN register entry (iac#2641).
+        # Every suppressed finding needs an ISE-NNN register entry (see
+        # "Suppressing a finding" in templates/consumer-pipeline/README.md).
         # Runs before the scan so an undocumented suppression fails the build
         # before it can silence anything.
         uses: TheSmallCompany/healthcare-iac-onboarding/.github/actions/trivyignore-register-check@main
@@ -464,7 +466,7 @@ jobs:
           register-path: docs/security/image-scan-exceptions.md
 
       # Shift-left image scan — scans the built image before it is pushed.
-      # Full threshold rationale on the build-dev job above (iac#2396). The
+      # Full threshold rationale on the build-dev job above. The
       # config MUST stay identical across dev/staging/prod: a prod gate weaker
       # than the dev gate is enforced against by
       # scripts/lint-template-image-scan.sh.
@@ -489,7 +491,7 @@ jobs:
         run: |
           docker push "${{ steps.ecr.outputs.registry }}/${{ matrix.service.repo }}:${GITHUB_SHA}"
 
-      # Sigstore keyless required for prod per ADR-47 §D8. The signature's
+      # Sigstore keyless signing is required for prod. The signature's
       # OIDC sub-claim includes `environment:prod`, which the cluster's
       # Kyverno verify-image policy pins — only signatures produced by
       # this exact prod-gated job satisfy admission.
