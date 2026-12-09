@@ -13,6 +13,9 @@ on:
       # Tests also read templates/: the D1 checks read build-and-promote.yml,
       # and the register-format checks read consumer-pipeline/README.md.
       - 'templates/**'
+      - 'scripts/**'
+      - '.yq.version'
+      - '.yq.sha256'
       - '.github/workflows/test-actions.yml'
   push:
     branches: [main]
@@ -21,6 +24,9 @@ on:
       # Tests also read templates/: the D1 checks read build-and-promote.yml,
       # and the register-format checks read consumer-pipeline/README.md.
       - 'templates/**'
+      - 'scripts/**'
+      - '.yq.version'
+      - '.yq.sha256'
       - '.github/workflows/test-actions.yml'
 
 permissions:
@@ -33,10 +39,15 @@ jobs:
       - uses: actions/checkout@v6
       - name: Install bats-core
         run: sudo npm install -g bats@1.10.0
+      # The pinned yq (.yq.version, checked against .yq.sha256), never the
+      # runner's: yq v4.54.2 accepts invalid YAML that v4.54.1 rejects, and
+      # the lint and its tests rely on yq refusing a broken file.
+      - name: Install yq (pinned)
+        run: ./scripts/install-yq.sh
       - name: Test composite actions
         run: |
           set -euo pipefail
-          for dir in .github/actions/*/__tests__; do
+          for dir in .github/actions/*/__tests__ scripts/__tests__; do
             if [[ -d "$dir" ]] && compgen -G "$dir/*.bats" > /dev/null; then
               echo "::group::Testing $dir"
               bats "$dir"/*.bats
