@@ -13,6 +13,7 @@ on:
       # Tests also read templates/: the D1 checks read build-and-promote.yml,
       # and the register-format checks read consumer-pipeline/README.md.
       - 'templates/**'
+      - 'scripts/**'
       - '.github/workflows/test-actions.yml'
   push:
     branches: [main]
@@ -21,6 +22,7 @@ on:
       # Tests also read templates/: the D1 checks read build-and-promote.yml,
       # and the register-format checks read consumer-pipeline/README.md.
       - 'templates/**'
+      - 'scripts/**'
       - '.github/workflows/test-actions.yml'
 
 permissions:
@@ -36,7 +38,7 @@ jobs:
       - name: Test composite actions
         run: |
           set -euo pipefail
-          for dir in .github/actions/*/__tests__; do
+          for dir in .github/actions/*/__tests__ scripts/__tests__; do
             if [[ -d "$dir" ]] && compgen -G "$dir/*.bats" > /dev/null; then
               echo "::group::Testing $dir"
               bats "$dir"/*.bats
