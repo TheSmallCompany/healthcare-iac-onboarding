@@ -950,6 +950,22 @@ EOF
   done
 }
 
+@test "lint-templates.yml and test-actions.yml install the pinned yq before anything uses it" {
+  # The runner's yq moves with the image; v4.54.2 accepts invalid YAML that
+  # the pinned v4.54.1 rejects, which turned this suite red on 2026-12-08.
+  local wf name first_install first_user
+  for name in lint-templates test-actions; do
+    wf="$SCRIPTS_DIR/../.github/workflows/${name}.yml"
+    run yq '.jobs[].steps[] | select((.run // "") | test("install-yq\\.sh")) | .run' "$wf"
+    [[ "$output" == *"install-yq.sh"* ]] || { echo "${name}.yml has no install-yq.sh step"; return 1; }
+  done
+  # In lint-templates.yml the install precedes the lint within resolve-pins.
+  wf="$SCRIPTS_DIR/../.github/workflows/lint-templates.yml"
+  first_install="$(yq '.jobs["resolve-pins"].steps | to_entries | map(select((.value.run // "") | test("install-yq"))) | .[0].key' "$wf")"
+  first_user="$(yq '.jobs["resolve-pins"].steps | to_entries | map(select((.value.run // "") | test("lint-action-refs-resolve"))) | .[0].key' "$wf")"
+  [ "$first_install" -lt "$first_user" ]
+}
+
 # ── Prerequisites and CLI ────────────────────────────────────────────────────
 
 @test "gh missing is exit 2 (UNDETERMINED), not a pass and not a FAIL" {

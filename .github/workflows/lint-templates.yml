@@ -21,6 +21,8 @@ on:
       - '.github/workflows/**'
       - '.github/actions/**'
       - 'scripts/**'
+      - '.yq.version'
+      - '.yq.sha256'
   push:
     branches: [main]
     paths:
@@ -29,6 +31,8 @@ on:
       - '.github/workflows/**'
       - '.github/actions/**'
       - 'scripts/**'
+      - '.yq.version'
+      - '.yq.sha256'
 
 permissions:
   contents: read
@@ -47,6 +51,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The pinned yq (.yq.version, checked against .yq.sha256), never the
+      # runner's: yq v4.54.2 accepts invalid YAML that v4.54.1 rejects, and
+      # the lint and its tests rely on yq refusing a broken file.
+      - name: Install yq (pinned)
+        run: ./scripts/install-yq.sh
       # Every third-party `uses:` in templates/, .github/workflows/ and
       # .github/actions/ must exist on GitHub as a tag, branch or full SHA.
       # scripts/lint-action-refs-resolve.sh is a byte-identical copy of
