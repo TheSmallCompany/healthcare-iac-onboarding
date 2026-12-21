@@ -39,6 +39,35 @@
 # unless your job is gated by the prod Environment, defending against a
 # compromised dev workflow leaking the prod role.
 #
+# Container services (`services:` in your infra-contract.yaml):
+#   A service runs the image tagged `run` in its repository. After a dev
+#   build pushes an image under its commit tag, the step "Deploy the new
+#   image to its services" deploys it to every service that runs that
+#   repository: it moves `run` to the new image, starts new tasks
+#   (`aws ecs update-service --force-new-deployment`), waits for the
+#   service to settle, and fails unless every running task runs the
+#   image's digest. A repository no service runs is left alone.
+#
+# Approving images by hand: set APPROVE_IMAGES_BY_HAND (below) to
+#   "true". The build then pushes its commit tag and prints the image's
+#   digest, and `run` stays where it is. Nothing new runs until a person
+#   deploys that digest with the deploy step.
+#
+# Deploying an approved image (and going back to an earlier one):
+#   Run this workflow by hand on main with target_env, deploy_service (a
+#   service id from your contract) and deploy_digest (sha256:<64 hex>):
+#     gh workflow run build-and-promote.yml --ref main \
+#       -f target_env=dev -f deploy_service=<id> -f deploy_digest=sha256:<hex>
+#   The deploy-image job refuses a digest the repository does not hold,
+#   moves `run` to it, rolls the service out, waits until it settles, and
+#   fails unless every running task runs that digest; then it prints it.
+#   Rolling back is the same step with an earlier digest
+#   (deployment_status lists the digests each service ran). GitHub
+#   records who ran it, in the run's "triggered by" and its summary.
+#   It changes only which image runs. It does not undo database changes:
+#   going back to an image from before a schema migration needs the
+#   database restored as well.
+#
 
 name: build-and-promote
 
@@ -48,10 +77,23 @@ on:
   workflow_dispatch:
     inputs:
       target_env:
-        description: "Promote to: staging | prod"
+        description: "Promote to, or deploy in: staging | prod | dev (dev: deploy only)"
         required: true
         type: choice
-        options: [staging, prod]
+        options: [staging, prod, dev]
+      # Deploy an approved image to one container service instead of
+      # promoting (see "Deploying an approved image" above). Both are
+      # checked before anything is read: a service id, and sha256:<64 hex>.
+      deploy_service:
+        description: "Deploy: the service id (empty = promote)"
+        required: false
+        type: string
+        default: ""
+      deploy_digest:
+        description: "Deploy: the image digest, sha256:<64 hex>"
+        required: false
+        type: string
+        default: ""
   # Bot-driven re-fire after a contract-sync
   # PR merges. The consumer-onboarding bot POSTs repository_dispatch
   # with this event_type because GitHub suppresses push triggers on
@@ -70,6 +112,11 @@ permissions:
 env:
   CUSTOMER_CODE: "{{ .CustomerCode }}"
   ECR_REPO_PREFIX: "{{ .EcrRepoPrefix }}"
+  # "false": a dev build deploys its image to the container services that
+  # run its repository (moves `run`). "true": a dev build only pushes its
+  # commit tag; a person deploys an approved digest with the deploy step.
+  # See "Approving images by hand" at the top of this file.
+  APPROVE_IMAGES_BY_HAND: "false"
   # IMAGE_NAME removed — per-service name comes from matrix.service.name,
   # which the resolve-services job derives from
   # ecr_repositories.repositories[].name in your infra-contract.yaml.
@@ -328,6 +375,133 @@ jobs:
           cosign sign --yes \
             "${{ steps.ecr.outputs.registry }}/${{ matrix.service.repo }}:${GITHUB_SHA}"
 
+      - name: Install yq (for the deploy step)
+        uses: mikefarah/yq@master
+
+      # Container services only: deploys this image to the services that
+      # run this repository, or with APPROVE_IMAGES_BY_HAND "true" prints
+      # its digest and leaves `run` alone. The same block as the
+      # deploy-image jobs below.
+      - name: Deploy the new image to its services
+        env:
+          DEPLOY_ENV: dev
+          DEPLOY_REPOSITORY: ${{ matrix.service.repo }}
+          DEPLOY_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Deploy an image to container services (see "Deploying an approved
+          # image" at the top of this file). The same block runs after a dev
+          # build and in each deploy-image job; keep the copies identical.
+          # It changes only which image runs. It does not undo database changes:
+          # going back to an image from before a schema migration needs the
+          # database restored as well.
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+          [[ "$CUSTOMER_CODE" =~ ^[a-z][a-z0-9]{2,11}$ ]] \
+            || fail "CUSTOMER_CODE '${CUSTOMER_CODE}' is not a customer code"
+          [[ "$DEPLOY_ENV" =~ ^(dev|staging|prod)$ ]] \
+            || fail "unknown environment '${DEPLOY_ENV}'"
+          [[ "${APPROVE_IMAGES_BY_HAND:-}" =~ ^(true|false)$ ]] \
+            || fail "APPROVE_IMAGES_BY_HAND must be \"true\" or \"false\" (got '${APPROVE_IMAGES_BY_HAND:-}')"
+          region="${AWS_REGION:-us-east-1}"
+          cluster="hiac-${CUSTOMER_CODE}-${DEPLOY_ENV}-services"
+          actor="${GITHUB_TRIGGERING_ACTOR:-${GITHUB_ACTOR:-unknown}}"
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          media_types=(application/vnd.oci.image.index.v1+json
+            application/vnd.oci.image.manifest.v1+json
+            application/vnd.docker.distribution.manifest.list.v2+json
+            application/vnd.docker.distribution.manifest.v2+json)
+
+          # deploy <service id> <repository> <digest>
+          deploy() {
+            local id="$1" repo="$2" digest="$3"
+            local service="hiac-${CUSTOMER_CODE}-${DEPLOY_ENV}-svc-$1"
+            local image svc current media arns running
+            # 1. Only an image the repository holds.
+            image=$(aws ecr batch-get-image --repository-name "$repo" \
+              --image-ids imageDigest="$digest" --accepted-media-types "${media_types[@]}" \
+              --region "$region" --output json) || fail "could not read ${repo}: nothing was changed"
+            [[ "$(jq '.images | length' <<< "$image")" == "1" ]] \
+              || fail "${repo} holds no image ${digest}: nothing was changed"
+            # 2. Only a service that runs tasks now, so what runs can be checked.
+            svc=$(aws ecs describe-services --cluster "$cluster" --services "$service" \
+              --region "$region" --output json) || fail "could not read ${service}: nothing was changed"
+            [[ "$(jq -r '.services[0].status // "MISSING"' <<< "$svc")" == "ACTIVE" ]] \
+              || fail "${service} is not an active service in ${cluster}: nothing was changed"
+            [[ "$(jq -r '.services[0].desiredCount // 0' <<< "$svc")" -gt 0 ]] \
+              || fail "${service} runs no task now (${DEPLOY_ENV} is asleep): nothing was changed. Wake it, then deploy ${digest} again."
+            # 3. Move run: a copy of the image's manifest, with its media type.
+            # Nothing is rebuilt or uploaded again.
+            current=$(aws ecr describe-images --repository-name "$repo" --image-ids imageTag=run \
+              --region "$region" --query 'imageDetails[0].imageDigest' --output text 2> /dev/null || true)
+            [[ "$current" =~ ^sha256:[0-9a-f]{64}$ ]] || current=""
+            if [[ "$current" == "$digest" ]]; then
+              echo "run already names ${digest} in ${repo}."
+            else
+              jq -j '.images[0].imageManifest' <<< "$image" > "${RUNNER_TEMP:-.}/manifest.json"
+              media=$(jq -r '.images[0].imageManifestMediaType' <<< "$image")
+              aws ecr put-image --repository-name "$repo" --image-tag run \
+                --image-manifest "file://${RUNNER_TEMP:-.}/manifest.json" \
+                --image-manifest-media-type "$media" --image-digest "$digest" \
+                --region "$region" > /dev/null || fail "could not move run to ${digest} in ${repo}"
+              echo "Moved run in ${repo} from ${current:-no image} to ${digest}."
+            fi
+            # 4. Start new tasks on it, and wait until they replace the old ones.
+            aws ecs update-service --cluster "$cluster" --service "$service" \
+              --force-new-deployment --region "$region" > /dev/null \
+              || fail "could not roll out ${service}; run now names ${digest}"
+            aws ecs wait services-stable --cluster "$cluster" --services "$service" --region "$region" \
+              || fail "${service} did not settle on ${digest}: its new tasks did not start or did not pass their health check. run now names ${digest}; to go back, deploy ${current:-the previous digest}."
+            # 5. Read the digest each running task runs.
+            read -r -a arns <<< "$(aws ecs list-tasks --cluster "$cluster" --service-name "$service" \
+              --desired-status RUNNING --region "$region" --output json | jq -r '.taskArns | join(" ")')"
+            [[ "${#arns[@]}" -gt 0 ]] || fail "${service} has no running task to check"
+            running=$(aws ecs describe-tasks --cluster "$cluster" --tasks "${arns[@]}" \
+              --region "$region" --output json \
+              | jq -r '[.tasks[] | select(.lastStatus == "RUNNING") | .containers[]
+                       | select(.name == "service") | .imageDigest // "none"] | unique | join(" ")')
+            echo "${service}'s running tasks run: ${running:-nothing}"
+            [[ "$running" == "$digest" ]] || fail "${service} runs ${running:-nothing}, not ${digest}"
+            echo "::notice::${id} runs ${digest} (deployed by ${actor})"
+            echo "- ${id} (${DEPLOY_ENV}) runs \`${digest}\`, deployed by ${actor}" >> "$summary"
+          }
+
+          if [[ -n "${DEPLOY_REPOSITORY:-}" ]]; then
+            # After a build: the services that run this repository.
+            services=$(REPO="$DEPLOY_REPOSITORY" yq -r \
+              '.services // [] | .[] | select(.image.repository == strenv(REPO)) | .id' infra-contract.yaml)
+            if [[ -z "$services" ]]; then
+              echo "No service in infra-contract.yaml runs ${DEPLOY_REPOSITORY}: nothing to deploy."
+              exit 0
+            fi
+            digest=$(aws ecr describe-images --repository-name "$DEPLOY_REPOSITORY" \
+              --image-ids imageTag="$DEPLOY_TAG" --region "$region" \
+              --query 'imageDetails[0].imageDigest' --output text) || fail "could not read ${DEPLOY_REPOSITORY}:${DEPLOY_TAG}"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "${DEPLOY_REPOSITORY}:${DEPLOY_TAG} has no digest (got '${digest}')"
+            if [[ "$APPROVE_IMAGES_BY_HAND" == "true" ]]; then
+              for id in $services; do
+                echo "::notice::${DEPLOY_REPOSITORY}:${DEPLOY_TAG} is ${digest}; ${id} still runs the image tagged run. To deploy it once approved: gh workflow run build-and-promote.yml --ref main -f target_env=${DEPLOY_ENV} -f deploy_service=${id} -f deploy_digest=${digest}"
+                echo "- ${id}: built \`${digest}\`, not deployed (APPROVE_IMAGES_BY_HAND)" >> "$summary"
+              done
+              exit 0
+            fi
+            for id in $services; do
+              deploy "$id" "$DEPLOY_REPOSITORY" "$digest"
+            done
+          else
+            # By hand: one service, one digest.
+            [[ "${DEPLOY_SERVICE:-}" =~ ^[a-z][a-z0-9-]{1,34}$ ]] \
+              || fail "deploy_service must be a service id from infra-contract.yaml (got '${DEPLOY_SERVICE:-}')"
+            [[ "${DEPLOY_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] \
+              || fail "deploy_digest must be sha256: and 64 lowercase hex characters (got '${DEPLOY_DIGEST:-}')"
+            repo=$(SVC="$DEPLOY_SERVICE" yq -r \
+              '.services // [] | .[] | select(.id == strenv(SVC)) | .image.repository' infra-contract.yaml)
+            [[ -n "$repo" ]] || fail "infra-contract.yaml has no service ${DEPLOY_SERVICE}"
+            deploy "$DEPLOY_SERVICE" "$repo" "$DEPLOY_DIGEST"
+          fi
+
       - name: Open overlay-bump PR (dev, ${{ matrix.service.name }})
         # Replace this with whatever overlay-bump tool you use. The
         # canonical implementation in healthcare-iac uses a small
@@ -345,7 +519,7 @@ jobs:
   # ───────────────────────────────────────────────────────────────────
   promote-staging:
     needs: [status, resolve-services]
-    if: github.event_name == 'workflow_dispatch' && inputs.target_env == 'staging'
+    if: github.event_name == 'workflow_dispatch' && inputs.target_env == 'staging' && inputs.deploy_service == ''
     runs-on: ubuntu-latest
     environment: staging # Environment reviewers gate this
     strategy:
@@ -427,7 +601,7 @@ jobs:
   # ───────────────────────────────────────────────────────────────────
   promote-prod:
     needs: [status, resolve-services]
-    if: github.event_name == 'workflow_dispatch' && inputs.target_env == 'prod'
+    if: github.event_name == 'workflow_dispatch' && inputs.target_env == 'prod' && inputs.deploy_service == ''
     runs-on: ubuntu-latest
     environment: prod # Environment reviewers gate this
     strategy:
@@ -504,3 +678,440 @@ jobs:
         run: |
           echo "TODO: open PR against TheSmallCompany/healthcare-iac"
           echo "      bumping deploy/overlays/prod/${CUSTOMER_CODE}/${{ matrix.service.name }}/kustomization.yaml"
+
+  # ───────────────────────────────────────────────────────────────────
+  # Deploy an approved image — by hand (workflow_dispatch), one service
+  # ───────────────────────────────────────────────────────────────────
+  # The one way a person approves an image for a container service, and
+  # the way back to an earlier one: see "Deploying an approved image" at
+  # the top of this file. The inputs reach the step as environment
+  # variables, never as script text, and are checked before anything is
+  # read. Your CI role may move `run` and roll out only your own services.
+  # It changes only which image runs. It does not undo database changes:
+  # going back to an image from before a schema migration needs the
+  # database restored as well.
+  deploy-image-dev:
+    needs: [status, sleep-gate]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.target_env == 'dev'
+    runs-on: ubuntu-latest
+    environment: dev # scopes the role variable; its reviewers, if any, apply too
+    # One deploy at a time per environment; a second waits.
+    concurrency:
+      group: deploy-image-dev
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install yq
+        uses: mikefarah/yq@master
+
+      - name: Configure AWS credentials (OIDC, dev)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          # Env-scoped to the dev Environment, as build-dev.
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Deploy the approved image
+        env:
+          DEPLOY_ENV: dev
+          DEPLOY_SERVICE: ${{ inputs.deploy_service }}
+          DEPLOY_DIGEST: ${{ inputs.deploy_digest }}
+        run: |
+          set -euo pipefail
+          # Deploy an image to container services (see "Deploying an approved
+          # image" at the top of this file). The same block runs after a dev
+          # build and in each deploy-image job; keep the copies identical.
+          # It changes only which image runs. It does not undo database changes:
+          # going back to an image from before a schema migration needs the
+          # database restored as well.
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+          [[ "$CUSTOMER_CODE" =~ ^[a-z][a-z0-9]{2,11}$ ]] \
+            || fail "CUSTOMER_CODE '${CUSTOMER_CODE}' is not a customer code"
+          [[ "$DEPLOY_ENV" =~ ^(dev|staging|prod)$ ]] \
+            || fail "unknown environment '${DEPLOY_ENV}'"
+          [[ "${APPROVE_IMAGES_BY_HAND:-}" =~ ^(true|false)$ ]] \
+            || fail "APPROVE_IMAGES_BY_HAND must be \"true\" or \"false\" (got '${APPROVE_IMAGES_BY_HAND:-}')"
+          region="${AWS_REGION:-us-east-1}"
+          cluster="hiac-${CUSTOMER_CODE}-${DEPLOY_ENV}-services"
+          actor="${GITHUB_TRIGGERING_ACTOR:-${GITHUB_ACTOR:-unknown}}"
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          media_types=(application/vnd.oci.image.index.v1+json
+            application/vnd.oci.image.manifest.v1+json
+            application/vnd.docker.distribution.manifest.list.v2+json
+            application/vnd.docker.distribution.manifest.v2+json)
+
+          # deploy <service id> <repository> <digest>
+          deploy() {
+            local id="$1" repo="$2" digest="$3"
+            local service="hiac-${CUSTOMER_CODE}-${DEPLOY_ENV}-svc-$1"
+            local image svc current media arns running
+            # 1. Only an image the repository holds.
+            image=$(aws ecr batch-get-image --repository-name "$repo" \
+              --image-ids imageDigest="$digest" --accepted-media-types "${media_types[@]}" \
+              --region "$region" --output json) || fail "could not read ${repo}: nothing was changed"
+            [[ "$(jq '.images | length' <<< "$image")" == "1" ]] \
+              || fail "${repo} holds no image ${digest}: nothing was changed"
+            # 2. Only a service that runs tasks now, so what runs can be checked.
+            svc=$(aws ecs describe-services --cluster "$cluster" --services "$service" \
+              --region "$region" --output json) || fail "could not read ${service}: nothing was changed"
+            [[ "$(jq -r '.services[0].status // "MISSING"' <<< "$svc")" == "ACTIVE" ]] \
+              || fail "${service} is not an active service in ${cluster}: nothing was changed"
+            [[ "$(jq -r '.services[0].desiredCount // 0' <<< "$svc")" -gt 0 ]] \
+              || fail "${service} runs no task now (${DEPLOY_ENV} is asleep): nothing was changed. Wake it, then deploy ${digest} again."
+            # 3. Move run: a copy of the image's manifest, with its media type.
+            # Nothing is rebuilt or uploaded again.
+            current=$(aws ecr describe-images --repository-name "$repo" --image-ids imageTag=run \
+              --region "$region" --query 'imageDetails[0].imageDigest' --output text 2> /dev/null || true)
+            [[ "$current" =~ ^sha256:[0-9a-f]{64}$ ]] || current=""
+            if [[ "$current" == "$digest" ]]; then
+              echo "run already names ${digest} in ${repo}."
+            else
+              jq -j '.images[0].imageManifest' <<< "$image" > "${RUNNER_TEMP:-.}/manifest.json"
+              media=$(jq -r '.images[0].imageManifestMediaType' <<< "$image")
+              aws ecr put-image --repository-name "$repo" --image-tag run \
+                --image-manifest "file://${RUNNER_TEMP:-.}/manifest.json" \
+                --image-manifest-media-type "$media" --image-digest "$digest" \
+                --region "$region" > /dev/null || fail "could not move run to ${digest} in ${repo}"
+              echo "Moved run in ${repo} from ${current:-no image} to ${digest}."
+            fi
+            # 4. Start new tasks on it, and wait until they replace the old ones.
+            aws ecs update-service --cluster "$cluster" --service "$service" \
+              --force-new-deployment --region "$region" > /dev/null \
+              || fail "could not roll out ${service}; run now names ${digest}"
+            aws ecs wait services-stable --cluster "$cluster" --services "$service" --region "$region" \
+              || fail "${service} did not settle on ${digest}: its new tasks did not start or did not pass their health check. run now names ${digest}; to go back, deploy ${current:-the previous digest}."
+            # 5. Read the digest each running task runs.
+            read -r -a arns <<< "$(aws ecs list-tasks --cluster "$cluster" --service-name "$service" \
+              --desired-status RUNNING --region "$region" --output json | jq -r '.taskArns | join(" ")')"
+            [[ "${#arns[@]}" -gt 0 ]] || fail "${service} has no running task to check"
+            running=$(aws ecs describe-tasks --cluster "$cluster" --tasks "${arns[@]}" \
+              --region "$region" --output json \
+              | jq -r '[.tasks[] | select(.lastStatus == "RUNNING") | .containers[]
+                       | select(.name == "service") | .imageDigest // "none"] | unique | join(" ")')
+            echo "${service}'s running tasks run: ${running:-nothing}"
+            [[ "$running" == "$digest" ]] || fail "${service} runs ${running:-nothing}, not ${digest}"
+            echo "::notice::${id} runs ${digest} (deployed by ${actor})"
+            echo "- ${id} (${DEPLOY_ENV}) runs \`${digest}\`, deployed by ${actor}" >> "$summary"
+          }
+
+          if [[ -n "${DEPLOY_REPOSITORY:-}" ]]; then
+            # After a build: the services that run this repository.
+            services=$(REPO="$DEPLOY_REPOSITORY" yq -r \
+              '.services // [] | .[] | select(.image.repository == strenv(REPO)) | .id' infra-contract.yaml)
+            if [[ -z "$services" ]]; then
+              echo "No service in infra-contract.yaml runs ${DEPLOY_REPOSITORY}: nothing to deploy."
+              exit 0
+            fi
+            digest=$(aws ecr describe-images --repository-name "$DEPLOY_REPOSITORY" \
+              --image-ids imageTag="$DEPLOY_TAG" --region "$region" \
+              --query 'imageDetails[0].imageDigest' --output text) || fail "could not read ${DEPLOY_REPOSITORY}:${DEPLOY_TAG}"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "${DEPLOY_REPOSITORY}:${DEPLOY_TAG} has no digest (got '${digest}')"
+            if [[ "$APPROVE_IMAGES_BY_HAND" == "true" ]]; then
+              for id in $services; do
+                echo "::notice::${DEPLOY_REPOSITORY}:${DEPLOY_TAG} is ${digest}; ${id} still runs the image tagged run. To deploy it once approved: gh workflow run build-and-promote.yml --ref main -f target_env=${DEPLOY_ENV} -f deploy_service=${id} -f deploy_digest=${digest}"
+                echo "- ${id}: built \`${digest}\`, not deployed (APPROVE_IMAGES_BY_HAND)" >> "$summary"
+              done
+              exit 0
+            fi
+            for id in $services; do
+              deploy "$id" "$DEPLOY_REPOSITORY" "$digest"
+            done
+          else
+            # By hand: one service, one digest.
+            [[ "${DEPLOY_SERVICE:-}" =~ ^[a-z][a-z0-9-]{1,34}$ ]] \
+              || fail "deploy_service must be a service id from infra-contract.yaml (got '${DEPLOY_SERVICE:-}')"
+            [[ "${DEPLOY_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] \
+              || fail "deploy_digest must be sha256: and 64 lowercase hex characters (got '${DEPLOY_DIGEST:-}')"
+            repo=$(SVC="$DEPLOY_SERVICE" yq -r \
+              '.services // [] | .[] | select(.id == strenv(SVC)) | .image.repository' infra-contract.yaml)
+            [[ -n "$repo" ]] || fail "infra-contract.yaml has no service ${DEPLOY_SERVICE}"
+            deploy "$DEPLOY_SERVICE" "$repo" "$DEPLOY_DIGEST"
+          fi
+
+  deploy-image-staging:
+    needs: [status]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.target_env == 'staging' && inputs.deploy_service != ''
+    runs-on: ubuntu-latest
+    environment: staging # scopes the role variable; its reviewers, if any, apply too
+    # One deploy at a time per environment; a second waits.
+    concurrency:
+      group: deploy-image-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install yq
+        uses: mikefarah/yq@master
+
+      - name: Configure AWS credentials (OIDC, staging)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          # Env-scoped to the staging Environment, as promote-staging.
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Deploy the approved image
+        env:
+          DEPLOY_ENV: staging
+          DEPLOY_SERVICE: ${{ inputs.deploy_service }}
+          DEPLOY_DIGEST: ${{ inputs.deploy_digest }}
+        run: |
+          set -euo pipefail
+          # Deploy an image to container services (see "Deploying an approved
+          # image" at the top of this file). The same block runs after a dev
+          # build and in each deploy-image job; keep the copies identical.
+          # It changes only which image runs. It does not undo database changes:
+          # going back to an image from before a schema migration needs the
+          # database restored as well.
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+          [[ "$CUSTOMER_CODE" =~ ^[a-z][a-z0-9]{2,11}$ ]] \
+            || fail "CUSTOMER_CODE '${CUSTOMER_CODE}' is not a customer code"
+          [[ "$DEPLOY_ENV" =~ ^(dev|staging|prod)$ ]] \
+            || fail "unknown environment '${DEPLOY_ENV}'"
+          [[ "${APPROVE_IMAGES_BY_HAND:-}" =~ ^(true|false)$ ]] \
+            || fail "APPROVE_IMAGES_BY_HAND must be \"true\" or \"false\" (got '${APPROVE_IMAGES_BY_HAND:-}')"
+          region="${AWS_REGION:-us-east-1}"
+          cluster="hiac-${CUSTOMER_CODE}-${DEPLOY_ENV}-services"
+          actor="${GITHUB_TRIGGERING_ACTOR:-${GITHUB_ACTOR:-unknown}}"
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          media_types=(application/vnd.oci.image.index.v1+json
+            application/vnd.oci.image.manifest.v1+json
+            application/vnd.docker.distribution.manifest.list.v2+json
+            application/vnd.docker.distribution.manifest.v2+json)
+
+          # deploy <service id> <repository> <digest>
+          deploy() {
+            local id="$1" repo="$2" digest="$3"
+            local service="hiac-${CUSTOMER_CODE}-${DEPLOY_ENV}-svc-$1"
+            local image svc current media arns running
+            # 1. Only an image the repository holds.
+            image=$(aws ecr batch-get-image --repository-name "$repo" \
+              --image-ids imageDigest="$digest" --accepted-media-types "${media_types[@]}" \
+              --region "$region" --output json) || fail "could not read ${repo}: nothing was changed"
+            [[ "$(jq '.images | length' <<< "$image")" == "1" ]] \
+              || fail "${repo} holds no image ${digest}: nothing was changed"
+            # 2. Only a service that runs tasks now, so what runs can be checked.
+            svc=$(aws ecs describe-services --cluster "$cluster" --services "$service" \
+              --region "$region" --output json) || fail "could not read ${service}: nothing was changed"
+            [[ "$(jq -r '.services[0].status // "MISSING"' <<< "$svc")" == "ACTIVE" ]] \
+              || fail "${service} is not an active service in ${cluster}: nothing was changed"
+            [[ "$(jq -r '.services[0].desiredCount // 0' <<< "$svc")" -gt 0 ]] \
+              || fail "${service} runs no task now (${DEPLOY_ENV} is asleep): nothing was changed. Wake it, then deploy ${digest} again."
+            # 3. Move run: a copy of the image's manifest, with its media type.
+            # Nothing is rebuilt or uploaded again.
+            current=$(aws ecr describe-images --repository-name "$repo" --image-ids imageTag=run \
+              --region "$region" --query 'imageDetails[0].imageDigest' --output text 2> /dev/null || true)
+            [[ "$current" =~ ^sha256:[0-9a-f]{64}$ ]] || current=""
+            if [[ "$current" == "$digest" ]]; then
+              echo "run already names ${digest} in ${repo}."
+            else
+              jq -j '.images[0].imageManifest' <<< "$image" > "${RUNNER_TEMP:-.}/manifest.json"
+              media=$(jq -r '.images[0].imageManifestMediaType' <<< "$image")
+              aws ecr put-image --repository-name "$repo" --image-tag run \
+                --image-manifest "file://${RUNNER_TEMP:-.}/manifest.json" \
+                --image-manifest-media-type "$media" --image-digest "$digest" \
+                --region "$region" > /dev/null || fail "could not move run to ${digest} in ${repo}"
+              echo "Moved run in ${repo} from ${current:-no image} to ${digest}."
+            fi
+            # 4. Start new tasks on it, and wait until they replace the old ones.
+            aws ecs update-service --cluster "$cluster" --service "$service" \
+              --force-new-deployment --region "$region" > /dev/null \
+              || fail "could not roll out ${service}; run now names ${digest}"
+            aws ecs wait services-stable --cluster "$cluster" --services "$service" --region "$region" \
+              || fail "${service} did not settle on ${digest}: its new tasks did not start or did not pass their health check. run now names ${digest}; to go back, deploy ${current:-the previous digest}."
+            # 5. Read the digest each running task runs.
+            read -r -a arns <<< "$(aws ecs list-tasks --cluster "$cluster" --service-name "$service" \
+              --desired-status RUNNING --region "$region" --output json | jq -r '.taskArns | join(" ")')"
+            [[ "${#arns[@]}" -gt 0 ]] || fail "${service} has no running task to check"
+            running=$(aws ecs describe-tasks --cluster "$cluster" --tasks "${arns[@]}" \
+              --region "$region" --output json \
+              | jq -r '[.tasks[] | select(.lastStatus == "RUNNING") | .containers[]
+                       | select(.name == "service") | .imageDigest // "none"] | unique | join(" ")')
+            echo "${service}'s running tasks run: ${running:-nothing}"
+            [[ "$running" == "$digest" ]] || fail "${service} runs ${running:-nothing}, not ${digest}"
+            echo "::notice::${id} runs ${digest} (deployed by ${actor})"
+            echo "- ${id} (${DEPLOY_ENV}) runs \`${digest}\`, deployed by ${actor}" >> "$summary"
+          }
+
+          if [[ -n "${DEPLOY_REPOSITORY:-}" ]]; then
+            # After a build: the services that run this repository.
+            services=$(REPO="$DEPLOY_REPOSITORY" yq -r \
+              '.services // [] | .[] | select(.image.repository == strenv(REPO)) | .id' infra-contract.yaml)
+            if [[ -z "$services" ]]; then
+              echo "No service in infra-contract.yaml runs ${DEPLOY_REPOSITORY}: nothing to deploy."
+              exit 0
+            fi
+            digest=$(aws ecr describe-images --repository-name "$DEPLOY_REPOSITORY" \
+              --image-ids imageTag="$DEPLOY_TAG" --region "$region" \
+              --query 'imageDetails[0].imageDigest' --output text) || fail "could not read ${DEPLOY_REPOSITORY}:${DEPLOY_TAG}"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "${DEPLOY_REPOSITORY}:${DEPLOY_TAG} has no digest (got '${digest}')"
+            if [[ "$APPROVE_IMAGES_BY_HAND" == "true" ]]; then
+              for id in $services; do
+                echo "::notice::${DEPLOY_REPOSITORY}:${DEPLOY_TAG} is ${digest}; ${id} still runs the image tagged run. To deploy it once approved: gh workflow run build-and-promote.yml --ref main -f target_env=${DEPLOY_ENV} -f deploy_service=${id} -f deploy_digest=${digest}"
+                echo "- ${id}: built \`${digest}\`, not deployed (APPROVE_IMAGES_BY_HAND)" >> "$summary"
+              done
+              exit 0
+            fi
+            for id in $services; do
+              deploy "$id" "$DEPLOY_REPOSITORY" "$digest"
+            done
+          else
+            # By hand: one service, one digest.
+            [[ "${DEPLOY_SERVICE:-}" =~ ^[a-z][a-z0-9-]{1,34}$ ]] \
+              || fail "deploy_service must be a service id from infra-contract.yaml (got '${DEPLOY_SERVICE:-}')"
+            [[ "${DEPLOY_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] \
+              || fail "deploy_digest must be sha256: and 64 lowercase hex characters (got '${DEPLOY_DIGEST:-}')"
+            repo=$(SVC="$DEPLOY_SERVICE" yq -r \
+              '.services // [] | .[] | select(.id == strenv(SVC)) | .image.repository' infra-contract.yaml)
+            [[ -n "$repo" ]] || fail "infra-contract.yaml has no service ${DEPLOY_SERVICE}"
+            deploy "$DEPLOY_SERVICE" "$repo" "$DEPLOY_DIGEST"
+          fi
+
+  deploy-image-prod:
+    needs: [status]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.target_env == 'prod' && inputs.deploy_service != ''
+    runs-on: ubuntu-latest
+    environment: prod # scopes the role variable; its reviewers, if any, apply too
+    # One deploy at a time per environment; a second waits.
+    concurrency:
+      group: deploy-image-prod
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install yq
+        uses: mikefarah/yq@master
+
+      - name: Configure AWS credentials (OIDC, prod)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          # Env-scoped to the prod Environment, as promote-prod.
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Deploy the approved image
+        env:
+          DEPLOY_ENV: prod
+          DEPLOY_SERVICE: ${{ inputs.deploy_service }}
+          DEPLOY_DIGEST: ${{ inputs.deploy_digest }}
+        run: |
+          set -euo pipefail
+          # Deploy an image to container services (see "Deploying an approved
+          # image" at the top of this file). The same block runs after a dev
+          # build and in each deploy-image job; keep the copies identical.
+          # It changes only which image runs. It does not undo database changes:
+          # going back to an image from before a schema migration needs the
+          # database restored as well.
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+          [[ "$CUSTOMER_CODE" =~ ^[a-z][a-z0-9]{2,11}$ ]] \
+            || fail "CUSTOMER_CODE '${CUSTOMER_CODE}' is not a customer code"
+          [[ "$DEPLOY_ENV" =~ ^(dev|staging|prod)$ ]] \
+            || fail "unknown environment '${DEPLOY_ENV}'"
+          [[ "${APPROVE_IMAGES_BY_HAND:-}" =~ ^(true|false)$ ]] \
+            || fail "APPROVE_IMAGES_BY_HAND must be \"true\" or \"false\" (got '${APPROVE_IMAGES_BY_HAND:-}')"
+          region="${AWS_REGION:-us-east-1}"
+          cluster="hiac-${CUSTOMER_CODE}-${DEPLOY_ENV}-services"
+          actor="${GITHUB_TRIGGERING_ACTOR:-${GITHUB_ACTOR:-unknown}}"
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          media_types=(application/vnd.oci.image.index.v1+json
+            application/vnd.oci.image.manifest.v1+json
+            application/vnd.docker.distribution.manifest.list.v2+json
+            application/vnd.docker.distribution.manifest.v2+json)
+
+          # deploy <service id> <repository> <digest>
+          deploy() {
+            local id="$1" repo="$2" digest="$3"
+            local service="hiac-${CUSTOMER_CODE}-${DEPLOY_ENV}-svc-$1"
+            local image svc current media arns running
+            # 1. Only an image the repository holds.
+            image=$(aws ecr batch-get-image --repository-name "$repo" \
+              --image-ids imageDigest="$digest" --accepted-media-types "${media_types[@]}" \
+              --region "$region" --output json) || fail "could not read ${repo}: nothing was changed"
+            [[ "$(jq '.images | length' <<< "$image")" == "1" ]] \
+              || fail "${repo} holds no image ${digest}: nothing was changed"
+            # 2. Only a service that runs tasks now, so what runs can be checked.
+            svc=$(aws ecs describe-services --cluster "$cluster" --services "$service" \
+              --region "$region" --output json) || fail "could not read ${service}: nothing was changed"
+            [[ "$(jq -r '.services[0].status // "MISSING"' <<< "$svc")" == "ACTIVE" ]] \
+              || fail "${service} is not an active service in ${cluster}: nothing was changed"
+            [[ "$(jq -r '.services[0].desiredCount // 0' <<< "$svc")" -gt 0 ]] \
+              || fail "${service} runs no task now (${DEPLOY_ENV} is asleep): nothing was changed. Wake it, then deploy ${digest} again."
+            # 3. Move run: a copy of the image's manifest, with its media type.
+            # Nothing is rebuilt or uploaded again.
+            current=$(aws ecr describe-images --repository-name "$repo" --image-ids imageTag=run \
+              --region "$region" --query 'imageDetails[0].imageDigest' --output text 2> /dev/null || true)
+            [[ "$current" =~ ^sha256:[0-9a-f]{64}$ ]] || current=""
+            if [[ "$current" == "$digest" ]]; then
+              echo "run already names ${digest} in ${repo}."
+            else
+              jq -j '.images[0].imageManifest' <<< "$image" > "${RUNNER_TEMP:-.}/manifest.json"
+              media=$(jq -r '.images[0].imageManifestMediaType' <<< "$image")
+              aws ecr put-image --repository-name "$repo" --image-tag run \
+                --image-manifest "file://${RUNNER_TEMP:-.}/manifest.json" \
+                --image-manifest-media-type "$media" --image-digest "$digest" \
+                --region "$region" > /dev/null || fail "could not move run to ${digest} in ${repo}"
+              echo "Moved run in ${repo} from ${current:-no image} to ${digest}."
+            fi
+            # 4. Start new tasks on it, and wait until they replace the old ones.
+            aws ecs update-service --cluster "$cluster" --service "$service" \
+              --force-new-deployment --region "$region" > /dev/null \
+              || fail "could not roll out ${service}; run now names ${digest}"
+            aws ecs wait services-stable --cluster "$cluster" --services "$service" --region "$region" \
+              || fail "${service} did not settle on ${digest}: its new tasks did not start or did not pass their health check. run now names ${digest}; to go back, deploy ${current:-the previous digest}."
+            # 5. Read the digest each running task runs.
+            read -r -a arns <<< "$(aws ecs list-tasks --cluster "$cluster" --service-name "$service" \
+              --desired-status RUNNING --region "$region" --output json | jq -r '.taskArns | join(" ")')"
+            [[ "${#arns[@]}" -gt 0 ]] || fail "${service} has no running task to check"
+            running=$(aws ecs describe-tasks --cluster "$cluster" --tasks "${arns[@]}" \
+              --region "$region" --output json \
+              | jq -r '[.tasks[] | select(.lastStatus == "RUNNING") | .containers[]
+                       | select(.name == "service") | .imageDigest // "none"] | unique | join(" ")')
+            echo "${service}'s running tasks run: ${running:-nothing}"
+            [[ "$running" == "$digest" ]] || fail "${service} runs ${running:-nothing}, not ${digest}"
+            echo "::notice::${id} runs ${digest} (deployed by ${actor})"
+            echo "- ${id} (${DEPLOY_ENV}) runs \`${digest}\`, deployed by ${actor}" >> "$summary"
+          }
+
+          if [[ -n "${DEPLOY_REPOSITORY:-}" ]]; then
+            # After a build: the services that run this repository.
+            services=$(REPO="$DEPLOY_REPOSITORY" yq -r \
+              '.services // [] | .[] | select(.image.repository == strenv(REPO)) | .id' infra-contract.yaml)
+            if [[ -z "$services" ]]; then
+              echo "No service in infra-contract.yaml runs ${DEPLOY_REPOSITORY}: nothing to deploy."
+              exit 0
+            fi
+            digest=$(aws ecr describe-images --repository-name "$DEPLOY_REPOSITORY" \
+              --image-ids imageTag="$DEPLOY_TAG" --region "$region" \
+              --query 'imageDetails[0].imageDigest' --output text) || fail "could not read ${DEPLOY_REPOSITORY}:${DEPLOY_TAG}"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "${DEPLOY_REPOSITORY}:${DEPLOY_TAG} has no digest (got '${digest}')"
+            if [[ "$APPROVE_IMAGES_BY_HAND" == "true" ]]; then
+              for id in $services; do
+                echo "::notice::${DEPLOY_REPOSITORY}:${DEPLOY_TAG} is ${digest}; ${id} still runs the image tagged run. To deploy it once approved: gh workflow run build-and-promote.yml --ref main -f target_env=${DEPLOY_ENV} -f deploy_service=${id} -f deploy_digest=${digest}"
+                echo "- ${id}: built \`${digest}\`, not deployed (APPROVE_IMAGES_BY_HAND)" >> "$summary"
+              done
+              exit 0
+            fi
+            for id in $services; do
+              deploy "$id" "$DEPLOY_REPOSITORY" "$digest"
+            done
+          else
+            # By hand: one service, one digest.
+            [[ "${DEPLOY_SERVICE:-}" =~ ^[a-z][a-z0-9-]{1,34}$ ]] \
+              || fail "deploy_service must be a service id from infra-contract.yaml (got '${DEPLOY_SERVICE:-}')"
+            [[ "${DEPLOY_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] \
+              || fail "deploy_digest must be sha256: and 64 lowercase hex characters (got '${DEPLOY_DIGEST:-}')"
+            repo=$(SVC="$DEPLOY_SERVICE" yq -r \
+              '.services // [] | .[] | select(.id == strenv(SVC)) | .image.repository' infra-contract.yaml)
+            [[ -n "$repo" ]] || fail "infra-contract.yaml has no service ${DEPLOY_SERVICE}"
+            deploy "$DEPLOY_SERVICE" "$repo" "$DEPLOY_DIGEST"
+          fi
