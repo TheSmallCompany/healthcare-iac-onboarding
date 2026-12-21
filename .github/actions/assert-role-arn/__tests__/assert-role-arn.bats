@@ -48,11 +48,20 @@ STATUS_EXAMPLE="$(cd "$(dirname "$BATS_TEST_FILENAME")/../../../.." && pwd)/temp
   ! grep -E 'vars\.AWS_ROLE_ARN_(DEV|STAGING|PROD)' "$TEMPLATE_YML"
 }
 
-@test "D1: build-and-promote.yml has exactly 4 vars.AWS_ROLE_ARN refs (1 status + 3 env jobs)" {
+@test "D1: build-and-promote.yml has exactly 7 vars.AWS_ROLE_ARN refs (1 status + 3 build/promote + 3 deploy-image)" {
   # Anchor to actual ${{ }} expressions, not the literal in comments.
   local count
   count=$(grep -cE '\$\{\{[[:space:]]*vars\.AWS_ROLE_ARN([^_A-Z]|$)' "$TEMPLATE_YML")
-  [ "$count" -eq 4 ]
+  [ "$count" -eq 7 ]
+}
+
+@test "D1: each deploy-image-<env> job declares environment: <env>, so it assumes that environment's role" {
+  # A deploy job scoped to the wrong Environment would read another
+  # environment's role ARN, e.g. a dev deploy holding the prod role.
+  local env
+  for env in dev staging prod; do
+    [ "$(yq ".jobs.\"deploy-image-${env}\".environment" "$TEMPLATE_YML")" = "$env" ]
+  done
 }
 
 @test "D1: build-and-promote.yml does not invoke assert-role-arn (pre-flight steps removed)" {

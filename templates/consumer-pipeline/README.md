@@ -6,12 +6,12 @@ their own application repo and then own. They are not reusable workflows
 pipeline to their needs without coupling to healthcare-iac's release
 cadence.
 
-| File                            | What it is                                                                                                                                                                                      |
-| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `build-and-promote.yml`         | The GitHub Actions workflow customers copy into `.github/workflows/`. Builds, **scans**, signs and pushes a container image, opens an overlay-bump PR, and gates promotion through `healthcare-iac-status`. |
-| `healthcare-iac-status.example` | A small snippet showing how to call the `healthcare-iac-status` composite action with the right inputs.                                                                                         |
-| `kustomization-bump.example`    | What an auto-generated overlay-bump PR looks like — the diff customers will see when their image promotes through environments.                                                                 |
-| `kyverno-image-signing.example` | The cluster-side Kyverno verify-image policy snippet that runs in the workload account. Reference only — the policy is applied by healthcare-iac, not the customer.                             |
+| File                            | What it is                                                                                                                                                                                                                                                                                                                        |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `build-and-promote.yml`         | The GitHub Actions workflow customers copy into `.github/workflows/`. Builds, **scans**, signs and pushes a container image, opens an overlay-bump PR, and gates promotion through `healthcare-iac-status`. A dev build also deploys the image to your container services; see [Container services](#container-services-preview). |
+| `healthcare-iac-status.example` | A small snippet showing how to call the `healthcare-iac-status` composite action with the right inputs.                                                                                                                                                                                                                           |
+| `kustomization-bump.example`    | What an auto-generated overlay-bump PR looks like — the diff customers will see when their image promotes through environments.                                                                                                                                                                                                   |
+| `kyverno-image-signing.example` | The cluster-side Kyverno verify-image policy snippet that runs in the workload account. Reference only — the policy is applied by healthcare-iac, not the customer.                                                                                                                                                               |
 
 ## Placeholders
 
@@ -40,12 +40,14 @@ After that, the onboarding service walks you through these steps:
 3. Configure branch protection on `deploy/overlays/staging/**` and
    `deploy/overlays/prod/**`.
 4. Push to `main` — first run should produce a green build, image push,
-   and overlay-bump PR for `dev`.
+   and overlay-bump PR for `dev`. If a container service runs that
+   repository, the build also deploys the image to it in `dev`.
 
 ## Environment variable convention
 
-Each env job (`build-dev`, `promote-staging`, `promote-prod`) and the
-`status` job declare a job-level `environment:`. When your repository is
+Each env job (`build-dev`, `promote-staging`, `promote-prod`), each
+deploy job (`deploy-image-dev`, `-staging`, `-prod`) and the `status` job
+declare a job-level `environment:`. When your repository is
 connected during onboarding, Healthcare IaC writes a single env-scoped
 variable `AWS_ROLE_ARN` to each GitHub Environment — GitHub's
 variable-scoping rules then ensure each job reads its own environment's
@@ -67,6 +69,45 @@ version that used `vars.AWS_ROLE_ARN_DEV / _STAGING / _PROD`, migrate it:
 2. Make sure every job that reads it declares `environment:` (`dev` for
    `status` and `build-dev`).
 3. Delete the `Pre-flight: assert AWS_ROLE_ARN_<ENV> is set` steps.
+
+## Container services (preview)
+
+This section applies only if your `infra-contract.yaml` has `services:`,
+container services that run one of your images on ECS Fargate. A service
+runs the image tagged `run` in its repository.
+
+- **Dev builds deploy by default.** After a dev build pushes an image under
+  its commit tag, the step "Deploy the new image to its services" deploys it
+  to every service that runs that repository. It moves `run` to the new
+  image, rolls the service out
+  (`aws ecs update-service --force-new-deployment`), waits for the service
+  to settle, and fails unless every running task runs the new digest. A
+  repository that no service runs is left alone. Staging and prod services
+  change only when someone runs the deploy step below.
+- **Approving images by hand.** Set `APPROVE_IMAGES_BY_HAND: "true"` in the
+  pipeline's `env:` and builds never deploy. A build then pushes only its
+  commit tag and prints the image's digest. `run` stays where it is, and
+  nothing new runs until someone deploys that digest with the deploy step.
+  The default, `"false"`, is the behaviour above.
+- **Deploying an approved image, or going back to an earlier one.** Run the
+  pipeline by hand on `main` with `target_env`, `deploy_service` (a service
+  id from your contract) and `deploy_digest`:
+
+  ```sh
+  gh workflow run build-and-promote.yml --ref main \
+    -f target_env=dev -f deploy_service=<id> -f deploy_digest=sha256:<64 hex>
+  ```
+
+  The deploy step refuses a digest the repository does not hold, moves `run`
+  to it, forces a new deployment, waits for the service to settle, and fails
+  unless every running task runs that digest; then it prints it. Going back
+  is the same step with an earlier digest: `deployment_status` lists the
+  digests each service ran. GitHub records who ran it: the run shows who
+  triggered it, and the step writes it in the run's summary.
+
+- **Database changes are not undone.** The deploy step changes only which
+  image runs. It does not undo database changes: going back to an image
+  from before a schema migration needs the database restored as well.
 
 ## Image scanning
 
@@ -180,8 +221,10 @@ unnecessary.
 - **Test orchestration.** The reference workflow doesn't run unit/integration
   tests — that's your repo's existing CI workflow. Wire `build-and-promote`
   to run after your tests pass (e.g., via `workflow_run`).
-- **Deploy targets.** The workflow only builds + pushes images and bumps
-  overlays. ArgoCD in the workload account does the actual deploy.
+- **Kubernetes deploys.** For workloads on the cluster, the workflow only
+  builds + pushes images and bumps overlays. ArgoCD in the workload account
+  does the actual deploy. Container services are the exception: the
+  workflow deploys those itself (see [Container services](#container-services-preview)).
 
 ## References
 
